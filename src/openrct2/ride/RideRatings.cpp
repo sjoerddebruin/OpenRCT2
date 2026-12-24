@@ -28,9 +28,7 @@
 #include "RideManager.hpp"
 #include "Station.h"
 #include "Track.h"
-#include "TrackData.h"
 #include "TrackIteration.h"
-#include "ted/TrackElementDescriptor.h"
 
 #include <iterator>
 
@@ -109,7 +107,7 @@ namespace OpenRCT2
     static void ride_ratings_score_close_proximity(RideRating::UpdateState& state, TileElement* inputTileElement);
     static void RideRatingsAdd(RideRating::Tuple& ratings, int32_t excitement, int32_t intensity, int32_t nausea);
 
-    static void FlatRideShelterCalculate(Ride& ride);
+    static uint8_t FlatRideGetShelteredEighths(const Ride& ride);
     static ShelteredEights GetNumOfShelteredEighths(const Ride& ride);
     static money64 RideComputeUpkeep(RideRating::UpdateState& state, const Ride& ride);
     static void SetUnreliabilityFactor(Ride& ride);
@@ -880,8 +878,7 @@ namespace OpenRCT2
 
     static void RideRatingsCalculate(RideRating::UpdateState& state, Ride& ride)
     {
-        const auto& ted = ride.getRideTypeDescriptor();
-        const auto& rrd = ted.RatingsData;
+        const auto& rrd = ride.getRideTypeDescriptor().RatingsData;
 
         switch (rrd.Type)
         {
@@ -890,15 +887,12 @@ namespace OpenRCT2
                     return;
                 break;
             case RatingsCalculationType::flatRide:
-            {
-                const bool wasTested = ride.flags.has(RideFlag::tested);
-                if (ted.flags.has(RtdFlag::isFlatRide) && rrd.RideShelter == kDynamicRideShelterRating && !wasTested)
+                if (rrd.RideShelter == kDynamicRideShelterRating && !ride.flags.has(RideFlag::tested))
                 {
-                    FlatRideShelterCalculate(ride);
+                    ride.shelteredEighths = FlatRideGetShelteredEighths(ride);
                 }
                 ride.flags.set(RideFlag::tested, RideFlag::noRawStats);
                 break;
-            }
             case RatingsCalculationType::stall:
                 ride.upkeepCost = RideComputeUpkeep(state, ride);
                 ride.windowInvalidateFlags.set(RideInvalidateFlag::income);
@@ -908,9 +902,16 @@ namespace OpenRCT2
 
         ride.unreliabilityFactor = rrd.Unreliability;
         SetUnreliabilityFactor(ride);
+
         const auto shelteredEighths = GetNumOfShelteredEighths(ride);
-        ride.shelteredEighths = (rrd.RideShelter == kDynamicRideShelterRating) ? shelteredEighths.TotalShelteredEighths
-                                                                               : rrd.RideShelter;
+        if (rrd.RideShelter != kDynamicRideShelterRating)
+        {
+            ride.shelteredEighths = rrd.RideShelter;
+        }
+        else if (rrd.Type != RatingsCalculationType::flatRide)
+        {
+            ride.shelteredEighths = shelteredEighths.TotalShelteredEighths;
+        }
 
         RideRating::Tuple ratings = rrd.BaseRatings;
         // Apply Modifiers
@@ -1423,26 +1424,40 @@ namespace OpenRCT2
         return result;
     }
 
-    static void FlatRideShelterCalculate(Ride& ride)
+    /**
+     * Calculates how many of the ride's tiles are sheltered, in eighths. Searches the whole map, as a maze has no fixed
+     * footprint and other flat rides can have missing pieces.
+     */
+    static uint8_t FlatRideGetShelteredEighths(const Ride& ride)
     {
-        auto stationIndex = RideGetFirstValidStationStart(ride);
-        auto startCoords = ride.getStation(stationIndex).getStart();
-        auto* originElement = MapGetTrackElementAtFromRide(startCoords, ride.id);
+        const auto* rideEntry = GetRideEntryByIndex(ride.subtype);
+        if (rideEntry != nullptr && rideEntry->flags.has(RideEntryFlag::isACoveredRide))
+            return 7;
 
-        uint16_t shelteredCount = 0;
-        CoordsXYE input = { startCoords, originElement };
-        do
+        int32_t numTiles = 0;
+        int32_t numShelteredTiles = 0;
+
+        TileElementIterator it;
+        TileElementIteratorBegin(&it);
+        while (TileElementIteratorNext(&it))
         {
-            const auto trackHeight = input.element->getBaseZ();
-            const auto* surfaceElement = MapGetSurfaceElementAt(CoordsXY{ input });
-            const bool terrainIsAboveTrack = surfaceElement != nullptr && surfaceElement->getBaseZ() > trackHeight;
-            if (terrainIsAboveTrack || TrackGetIsSheltered({ input, trackHeight }))
-            {
-                shelteredCount++;
-            }
-        } while (TrackSequenceGetNext(input, &input));
+            const auto* trackElement = it.element->asTrack();
+            if (trackElement == nullptr || trackElement->getRideIndex() != ride.id || trackElement->isGhost())
+                continue;
 
-        ride.shelteredLength = shelteredCount;
+            numTiles++;
+
+            const auto trackPos = CoordsXYZ{ TileCoordsXY{ it.x, it.y }.toCoordsXY(), trackElement->getBaseZ() };
+            const auto* surfaceElement = MapGetSurfaceElementAt(trackPos);
+            const bool isUnderground = surfaceElement != nullptr && surfaceElement->getBaseZ() > trackPos.z;
+            if (isUnderground || TrackGetIsSheltered(trackPos))
+                numShelteredTiles++;
+        }
+
+        if (numTiles == 0)
+            return 0;
+
+        return std::min(numShelteredTiles * 8 / numTiles, 7);
     }
 
     /**
@@ -1451,26 +1466,17 @@ namespace OpenRCT2
      */
     static ShelteredEights GetNumOfShelteredEighths(const Ride& ride)
     {
+        int32_t totalLength = ride.getTotalLength();
         int32_t shelteredLength = ride.shelteredLength;
+        int32_t lengthEighth = totalLength / 8;
+        int32_t lengthCounter = lengthEighth;
         uint8_t numShelteredEighths = 0;
-        const auto& rtd = ride.getRideTypeDescriptor();
-        if (rtd.flags.has(RtdFlag::isFlatRide))
+        for (int32_t i = 0; i < 7; i++)
         {
-            uint8_t length = GetTrackElementDescriptor(rtd.StartTrackPiece).sequenceData.numSequences;
-            numShelteredEighths = (shelteredLength * 10) / (length * 10 / 8);
-        }
-        else
-        {
-            int32_t totalLength = ride.getTotalLength();
-            int32_t lengthEighth = totalLength / 8;
-            int32_t lengthCounter = lengthEighth;
-            for (int32_t i = 0; i < 7; i++)
+            if (shelteredLength >= lengthCounter)
             {
-                if (shelteredLength >= lengthCounter)
-                {
-                    lengthCounter += lengthEighth;
-                    numShelteredEighths++;
-                }
+                lengthCounter += lengthEighth;
+                numShelteredEighths++;
             }
         }
 
